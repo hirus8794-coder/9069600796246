@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createBackPressCoordinator } from './backNavigation';
+import { createBackPressCoordinator, createDedupedBackTrigger } from './backNavigation';
 
 test('createBackPressCoordinator walks back step-by-step before asking to exit', () => {
   const coordinator = createBackPressCoordinator(2400);
@@ -31,4 +31,12 @@ test('createBackPressCoordinator walks back step-by-step before asking to exit',
 
   // Second press within window exits cleanly
   assert.equal(coordinator.handlePress({ now: 6000, tryStepBack: stepBack }), 'exit');
+});
+
+test('createDedupedBackTrigger blocks duplicate back signals fired within 120ms', () => {
+  const dedupe = createDedupedBackTrigger(120);
+  assert.equal(dedupe.shouldAccept(1000), true);
+  assert.equal(dedupe.shouldAccept(1040), false);
+  assert.equal(dedupe.shouldAccept(1119), false);
+  assert.equal(dedupe.shouldAccept(1150), true);
 });

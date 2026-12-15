@@ -38,9 +38,12 @@ import { AuthModal } from './components/AuthModal';
 import { GuestActionType, requiresAuthenticatedUser } from './utils/feedHelpers';
 import {
   createBackPressCoordinator,
+  createDedupedBackTrigger,
   dispatchTopBackHandler,
   ensureBackHistoryGuard,
   getActiveBackHandlerCount,
+  initBackHistoryGuard,
+  rearmBackHistoryGuard,
   subscribeBackLayerChanges,
   syncHistorySentinel,
 } from './utils/backNavigation';
@@ -122,6 +125,7 @@ export default function App() {
     Array<{ tab: MainTab; selectedVideoId: string | null; searchQuery?: string }>
   >([]);
   const backCoordinatorRef = useRef(createBackPressCoordinator(2400));
+  const backDedupeRef = useRef(createDedupedBackTrigger(120));
   const languageRef = useRef<LanguageCode>(language);
   languageRef.current = language;
   const appStateRef = useRef({
@@ -163,7 +167,7 @@ export default function App() {
       stack.push({ tab, selectedVideoId: vidId, searchQuery });
       if (stack.length > 25) stack.shift();
     }
-    ensureBackHistoryGuard(true);
+    ensureBackHistoryGuard(false);
   };
 
   const computeHasActiveLayer = () => {
@@ -266,7 +270,7 @@ export default function App() {
     initThemeOnBoot();
     void requestPersistentStorage();
     void hydrateLocalPublishedVideos();
-    ensureBackHistoryGuard(false);
+    initBackHistoryGuard();
 
     const unsubConfig = observePlatformConfig(setPlatformConfig);
     const unsubLayers = subscribeBackLayerChanges(() => {
@@ -339,72 +343,120 @@ export default function App() {
       return false;
     };
 
+    const showExitConfirmToast = () => {
+      showToast(
+        languageRef.current === 'si'
+          ? 'App එකෙන් පිටවීමට නැවත Back ඔබන්න'
+          : 'Press Back again to exit SL TIKTOK'
+      );
+    };
+
     const handlePopState = () => {
       if (window.location.pathname === '/owner-vault') {
         setOwnerAdminOpen(true);
+        rearmBackHistoryGuard();
+        return;
+      }
+
+      const state = window.history.state as { slGuard?: boolean } | null;
+      if (state?.slGuard) {
+        return;
+      }
+
+      if (!backDedupeRef.current.shouldAccept()) {
+        rearmBackHistoryGuard();
         return;
       }
 
       const outcome = backCoordinatorRef.current.handlePress({ tryStepBack });
       if (outcome === 'handled') {
-        window.setTimeout(() => {
-          if (computeHasActiveLayer()) {
-            ensureBackHistoryGuard(false);
-          }
-        }, 0);
+        rearmBackHistoryGuard();
         return;
       }
 
       if (outcome === 'confirm_exit') {
-        ensureBackHistoryGuard(true);
-        showToast(
-          languageRef.current === 'si'
-            ? 'App එකෙන් පිටවීමට නැවත Back ඔබන්න'
-            : 'Press Back again to exit SL TIKTOK'
-        );
+        rearmBackHistoryGuard();
+        showExitConfirmToast();
       }
     };
     window.addEventListener('popstate', handlePopState);
 
-    // Native Capacitor hardware Back button listener (prevents exiting APK in one press)
-    const capApp = (
-      window as unknown as {
-        Capacitor?: {
-          Plugins?: {
-            App?: {
-              addListener?: (
-                event: string,
-                cb: () => void
-              ) => Promise<{ remove: () => Promise<void> }> | { remove: () => void };
-              exitApp?: () => Promise<void> | void;
-            };
+    // Native Capacitor / WebView hardware Back button listener with late-init retry
+    type CapAppPlugin = {
+      addListener?: (
+        event: string,
+        cb: () => void
+      ) => Promise<{ remove: () => Promise<void> }> | { remove: () => void };
+      exitApp?: () => Promise<void> | void;
+    };
+
+    const resolveCapApp = (): CapAppPlugin | undefined => {
+      const cap = (
+        window as unknown as {
+          Capacitor?: {
+            Plugins?: { App?: CapAppPlugin };
+            registerPlugin?: (name: string) => CapAppPlugin;
           };
-        };
+        }
+      ).Capacitor;
+      if (!cap) return undefined;
+      if (cap.Plugins?.App?.addListener) return cap.Plugins.App;
+      if (typeof cap.registerPlugin === 'function') {
+        try {
+          const plugin = cap.registerPlugin('App');
+          if (plugin?.addListener) return plugin;
+        } catch {
+          // Ignore if plugin is unavailable
+        }
       }
-    ).Capacitor?.Plugins?.App;
+      return undefined;
+    };
 
     let capBackHandle: { remove: () => Promise<void> | void } | null = null;
-    if (capApp?.addListener) {
-      const maybePromise = capApp.addListener('backButton', () => {
-        const outcome = backCoordinatorRef.current.handlePress({ tryStepBack });
-        if (outcome === 'confirm_exit') {
-          showToast(
-            languageRef.current === 'si'
-              ? 'App එකෙන් පිටවීමට නැවත Back ඔබන්න'
-              : 'Press Back again to exit SL TIKTOK'
-          );
-        } else if (outcome === 'exit') {
-          void capApp.exitApp?.();
-        }
-      });
-      if (maybePromise && typeof (maybePromise as Promise<{ remove: () => Promise<void> }>).then === 'function') {
+    let capAttached = false;
+
+    const handleHardwareBack = () => {
+      if (!backDedupeRef.current.shouldAccept()) return;
+      const outcome = backCoordinatorRef.current.handlePress({ tryStepBack });
+      if (outcome === 'handled') {
+        rearmBackHistoryGuard();
+      } else if (outcome === 'confirm_exit') {
+        rearmBackHistoryGuard();
+        showExitConfirmToast();
+      } else if (outcome === 'exit') {
+        void resolveCapApp()?.exitApp?.();
+      }
+    };
+
+    const tryAttachCapacitorBack = () => {
+      if (capAttached) return;
+      const capApp = resolveCapApp();
+      if (!capApp?.addListener) return;
+      capAttached = true;
+      const maybePromise = capApp.addListener('backButton', handleHardwareBack);
+      if (
+        maybePromise &&
+        typeof (maybePromise as Promise<{ remove: () => Promise<void> }>).then === 'function'
+      ) {
         void (maybePromise as Promise<{ remove: () => Promise<void> }>).then((h) => {
           capBackHandle = h;
         });
       } else if (maybePromise && typeof (maybePromise as { remove: () => void }).remove === 'function') {
         capBackHandle = maybePromise as { remove: () => void };
       }
-    }
+    };
+
+    tryAttachCapacitorBack();
+    document.addEventListener('deviceready', tryAttachCapacitorBack);
+    const capTimers = [150, 600, 1500].map((ms) =>
+      window.setTimeout(tryAttachCapacitorBack, ms)
+    );
+
+    const handleLegacyBackButton = (e: Event) => {
+      e.preventDefault();
+      handleHardwareBack();
+    };
+    document.addEventListener('backbutton', handleLegacyBackButton);
 
     const syncLocalSession = () => {
       if (!auth.currentUser) {
@@ -465,6 +517,9 @@ export default function App() {
     return () => {
       unsubConfig();
       unsubLayers();
+      capTimers.forEach((id) => window.clearTimeout(id));
+      document.removeEventListener('deviceready', tryAttachCapacitorBack);
+      document.removeEventListener('backbutton', handleLegacyBackButton);
       window.removeEventListener(LOCAL_VIDEOS_UPDATED_EVENT, syncDeletedLocalPosts);
       window.removeEventListener('popstate', handlePopState);
       window.removeEventListener(LOCAL_AUTH_UPDATED_EVENT, syncLocalSession);
@@ -763,6 +818,7 @@ export default function App() {
     return (
       <div className="min-h-screen bg-black flex items-center justify-center">
         <div className="w-8 h-8 rounded-full border-2 border-[#FE2C55] border-t-transparent animate-spin" />
+        <OfflineIndicator language={language} />
       </div>
     );
   }
@@ -845,6 +901,7 @@ export default function App() {
             onNotify={showToast}
           />
         )}
+        <OfflineIndicator language={language} />
       </ErrorBoundary>
     );
   }
@@ -879,6 +936,7 @@ export default function App() {
             onNotify={showToast}
           />
         )}
+        <OfflineIndicator language={language} />
       </ErrorBoundary>
     );
   }
@@ -919,6 +977,7 @@ export default function App() {
             onNotify={showToast}
           />
         )}
+        <OfflineIndicator language={language} />
       </ErrorBoundary>
     );
   }
@@ -1428,7 +1487,7 @@ export default function App() {
             {toastMsg}
           </div>
         )}
-        <OfflineIndicator />
+        <OfflineIndicator language={language} />
       </div>
     </ErrorBoundary>
   );

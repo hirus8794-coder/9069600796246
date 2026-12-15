@@ -177,6 +177,8 @@ export function CreateVideoScreen({
 
   useBackHandler(showMusicModal, () => setShowMusicModal(false), 50);
   useBackHandler(capcutPromptOpen, () => setCapcutPromptOpen(false), 45);
+  useBackHandler(filtersOpen, () => setFiltersOpen(false), 40);
+  useBackHandler(speedBarOpen, () => setSpeedBarOpen(false), 40);
   useBackHandler(
     step === 'post',
     () => setStep(durationMode === 'TEXT' && !selectedBlob ? 'textStory' : 'edit'),

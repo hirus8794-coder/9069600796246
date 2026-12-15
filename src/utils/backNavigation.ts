@@ -6,6 +6,13 @@ interface BackHandlerEntry {
   onBack: () => void;
 }
 
+interface HistoryGuardState {
+  slRoot?: boolean;
+  slNav?: boolean;
+  slGuard?: boolean;
+  slGuardSeq?: number;
+}
+
 let nextHandlerId = 1;
 let sentinelSeq = 1;
 const activeHandlers: BackHandlerEntry[] = [];
@@ -19,6 +26,11 @@ function notifyLayerListeners() {
       // Ignore listener error
     }
   });
+}
+
+function currentRelativeUrl(): string {
+  if (typeof window === 'undefined') return '/';
+  return `${window.location.pathname}${window.location.search}${window.location.hash}`;
 }
 
 export function subscribeBackLayerChanges(cb: () => void): () => void {
@@ -47,20 +59,50 @@ export function dispatchTopBackHandler(): boolean {
   return true;
 }
 
-export function ensureBackHistoryGuard(force = false): void {
+export function initBackHistoryGuard(): void {
   if (typeof window === 'undefined' || !window.history) return;
   try {
-    const state = window.history.state as { slNav?: boolean; slGuardSeq?: number } | null;
-    if (force || !state?.slNav) {
+    const state = (window.history.state as HistoryGuardState | null) || null;
+    const url = currentRelativeUrl();
+    if (!state?.slGuard) {
+      if (!state?.slRoot) {
+        window.history.replaceState({ ...(state || {}), slRoot: true }, '', url);
+      }
       sentinelSeq += 1;
       window.history.pushState(
-        { ...(state || {}), slNav: true, slGuardSeq: sentinelSeq },
-        ''
+        { slNav: true, slGuard: true, slGuardSeq: sentinelSeq },
+        '',
+        url
       );
     }
   } catch {
     // Ignore history API restrictions in sandboxed environments
   }
+}
+
+export function ensureBackHistoryGuard(force = false): void {
+  if (typeof window === 'undefined' || !window.history) return;
+  try {
+    const state = (window.history.state as HistoryGuardState | null) || null;
+    if (force || !state?.slGuard) {
+      const url = currentRelativeUrl();
+      if (!state?.slRoot && !state?.slGuard) {
+        window.history.replaceState({ ...(state || {}), slRoot: true }, '', url);
+      }
+      sentinelSeq += 1;
+      window.history.pushState(
+        { slNav: true, slGuard: true, slGuardSeq: sentinelSeq },
+        '',
+        url
+      );
+    }
+  } catch {
+    // Ignore history API restrictions in sandboxed environments
+  }
+}
+
+export function rearmBackHistoryGuard(): void {
+  ensureBackHistoryGuard(false);
 }
 
 export function syncHistorySentinel(hasActiveAppLayer: boolean): void {
@@ -97,6 +139,22 @@ export function createBackPressCoordinator(exitWindowMs = 2400) {
   };
 }
 
+export function createDedupedBackTrigger(minIntervalMs = 120) {
+  let lastTriggerAt = 0;
+  return {
+    shouldAccept(now = Date.now()): boolean {
+      if (lastTriggerAt > 0 && now - lastTriggerAt < minIntervalMs) {
+        return false;
+      }
+      lastTriggerAt = now;
+      return true;
+    },
+    reset(): void {
+      lastTriggerAt = 0;
+    },
+  };
+}
+
 export function useBackHandler(active: boolean, onBack: () => void, priority = 10): void {
   const onBackRef = useRef(onBack);
   onBackRef.current = onBack;
@@ -110,7 +168,7 @@ export function useBackHandler(active: boolean, onBack: () => void, priority = 1
       onBack: () => onBackRef.current(),
     };
     activeHandlers.push(entry);
-    ensureBackHistoryGuard(true);
+    ensureBackHistoryGuard(false);
     notifyLayerListeners();
 
     return () => {
